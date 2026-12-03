@@ -1,60 +1,110 @@
-name: Build APK
+name: Build APK com Apktool
 
 on:
-  workflow_dispatch: # Permite rodar manualmente pelo botão no GitHub
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: Nome do aplicativo
+        required: true
+        type: string
+        default: Conecta 5G
+      credential:
+        description: Credencial opcional
+        required: false
+        type: string
+        default: ""
+      new_package:
+        description: Novo pacote opcional
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: write # Necessário para criar a Release e fazer upload do APK
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
-    env:
-      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-
     steps:
-      - name: Checkout source
+      - name: Baixar repositório
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Configurar Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
-          cache: gradle
+          java-version: '17'
 
-      - name: Grant execute permission
-        run: chmod +x gradlew
-
-      # --- AQUI ESTÁ O PASSO CRUCIAL ---
-      - name: Decodificar Keystore
+      - name: Verificar arquivos
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > release.keystore
-          # Opcional: Verifica se o arquivo foi criado e não está vazio
-          ls -lh release.keystore
+          test -f apk/conecta5g.apk
+          test -f scripts/customize.py
+          test -f scripts/rename_package.py
 
-      - name: Run Unit Tests
-        run: ./gradlew test
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget unzip
+          wget -q https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -O apktool.jar
 
-      - name: Build APK
-        run: ./gradlew assembleFullRelease 
-        # (Use o nome da tarefa que você configurou no build.gradle, ex: assembleRelease)
+      - name: Instalar Android Build Tools
+        run: |
+          mkdir -p "$HOME/android-sdk/cmdline-tools"
+          cd "$HOME/android-sdk/cmdline-tools"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O tools.zip
+          unzip -q tools.zip
+          mv cmdline-tools latest
+          yes | "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$HOME/android-sdk" --licenses
+          "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$HOME/android-sdk" "build-tools;35.0.0"
+          echo "$HOME/android-sdk/build-tools/35.0.0" >> "$GITHUB_PATH"
 
-      - name: Upload APK
+      - name: Descompilar APK
+        run: java -jar apktool.jar d -f apk/conecta5g.apk -o decoded
+
+      - name: Alterar pacote
+        if: ${{ inputs.new_package != '' }}
+        run: python3 scripts/rename_package.py decoded "${{ inputs.new_package }}"
+
+      - name: Personalizar aplicativo
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          APP_CREDENTIAL: ${{ inputs.credential }}
+        run: python3 scripts/customize.py decoded "$APP_NAME" "$APP_CREDENTIAL"
+
+      - name: Reconstruir APK
+        run: java -jar apktool.jar b decoded -o app-unsigned.apk
+
+      - name: Alinhar APK
+        run: zipalign -f 4 app-unsigned.apk app-aligned.apk
+
+      - name: Verificar assinatura
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_PASS" ]; then
+            echo "Faltam as quatro Secrets de assinatura no GitHub."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          test -s "$RUNNER_TEMP/release.jks"
+
+      - name: Assinar APK
+        env:
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          apksigner sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out conecta5g-personalizado.apk app-aligned.apk
+          apksigner verify --verbose conecta5g-personalizado.apk
+          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Disponibilizar APK
         uses: actions/upload-artifact@v4
         with:
-          name: source-apk
-          path: app/build/outputs/apk/**/*.apk
-
-      # Opcional: Se quiser criar uma Release automaticamente
-      - name: Publish Release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create v1.0.0 app/build/outputs/apk/**/*.apk \
-            --title "Release v1.0.0" \
-            --notes "APK gerado automaticamente."
+          name: conecta5g-personalizado
+          path: conecta5g-personalizado.apk
+          retention-days: 7
