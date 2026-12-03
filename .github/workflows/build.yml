@@ -1,0 +1,60 @@
+name: Build APK
+
+on:
+  workflow_dispatch: # Permite rodar manualmente pelo botão no GitHub
+
+permissions:
+  contents: write # Necessário para criar a Release e fazer upload do APK
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Grant execute permission
+        run: chmod +x gradlew
+
+      # --- AQUI ESTÁ O PASSO CRUCIAL ---
+      - name: Decodificar Keystore
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > release.keystore
+          # Opcional: Verifica se o arquivo foi criado e não está vazio
+          ls -lh release.keystore
+
+      - name: Run Unit Tests
+        run: ./gradlew test
+
+      - name: Build APK
+        run: ./gradlew assembleFullRelease 
+        # (Use o nome da tarefa que você configurou no build.gradle, ex: assembleRelease)
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-apk
+          path: app/build/outputs/apk/**/*.apk
+
+      # Opcional: Se quiser criar uma Release automaticamente
+      - name: Publish Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.0.0 app/build/outputs/apk/**/*.apk \
+            --title "Release v1.0.0" \
+            --notes "APK gerado automaticamente."
